@@ -799,4 +799,289 @@ describe('EscrowReconciliationService (#347)', () => {
       expect(spy).toHaveBeenCalledWith({ actorId: admin._id.toString() });
     });
   });
+
+  // ── Failure and race branches (#351) ────────────────────────────────────────
+  //
+  // The suite above covers the reconciliation happy paths and the headline
+  // drift/terminal-race requirements. These cover the branches that only run
+  // when something goes wrong mid-flight — the ones where a bug would either
+  // mutate money state on bad data or lose an operator's audit trail. Before
+  // these, branch coverage of the service sat at 66.98%, under the 80% the
+  // issue requires.
+
+  describe('rejects inputs it cannot reconcile', () => {
+    it('throws 404 for an escrow that does not exist', async () => {
+      await expect(
+        buildService().reconcileEscrow(String(new Types.ObjectId())),
+      ).rejects.toMatchObject({
+        statusCode: 404,
+        message: 'Escrow not found for reconciliation.',
+      });
+    });
+
+    it('throws 400 for an escrow with no contract to reconcile against', async () => {
+      const escrow = await seedEscrow({ status: EscrowStatus.PENDING });
+
+      await expect(buildService().reconcileEscrow(String(escrow._id))).rejects.toMatchObject({
+        statusCode: 400,
+        message: 'Escrow does not have a Soroban contractId to reconcile against.',
+      });
+    });
+
+    it('throws 404 when the escrow is deleted after the lock is taken', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100 });
+      // Deleted between the pre-lock lookup and the in-lock reload: the
+      // service must not reconcile against the stale pre-lock copy.
+      // `findByIdOrContractId` resolves through `findById`, so only the
+      // second call — the reload inside the lock — returns nothing.
+      const live = await escrowRepository.findById(String(escrow._id));
+      let lookups = 0;
+      jest.spyOn(escrowRepository, 'findById').mockImplementation(async () => {
+        lookups += 1;
+        return lookups === 1 ? live : null;
+      });
+
+      await expect(
+        buildService({
+          [contractId]: { status: 'locked', balance: 1_000_000_000 },
+        }).reconcileEscrow(String(escrow._id)),
+      ).rejects.toMatchObject({
+        statusCode: 404,
+        message: 'Escrow disappeared during reconciliation.',
+      });
+    });
+
+    it('throws 400 when the contract reference is cleared after the lock is taken', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100 });
+      const live = await escrowRepository.findById(String(escrow._id));
+      let lookups = 0;
+      jest.spyOn(escrowRepository, 'findById').mockImplementation(async () => {
+        lookups += 1;
+        if (lookups === 1) return live;
+        // Cleared by an admin between the pre-lock lookup and the reload.
+        const detached = live as unknown as { contractId?: string };
+        return { ...detached, contractId: undefined } as never;
+      });
+
+      await expect(
+        buildService({
+          [contractId]: { status: 'locked', balance: 1_000_000_000 },
+        }).reconcileEscrow(String(escrow._id)),
+      ).rejects.toMatchObject({ statusCode: 400 });
+    });
+
+    it('rejects an unknown outcome filter rather than returning everything', async () => {
+      await expect(
+        escrowReconciliationService.listOutcomes({
+          outcome: 'bogus' as never,
+        }),
+      ).rejects.toMatchObject({ statusCode: 400 });
+    });
+  });
+
+  describe('does not mistake a failure for a clean result', () => {
+    it('propagates a failure raised inside the critical section', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId });
+      const failure = new Error('database connection lost mid-reconciliation');
+      jest.spyOn(escrowRepository, 'findById').mockRejectedValueOnce(failure);
+
+      // Once the lock is held, a failure is a real failure. Reporting it as
+      // `skipped` (the pre-lock path) would make a broken sweep look healthy.
+      await expect(
+        buildService({ [contractId]: { status: 'locked', balance: 1n as never } }).reconcileEscrow(
+          String(escrow._id),
+        ),
+      ).rejects.toThrow(failure);
+    });
+
+    it('reports an unexpected contract-state failure as an error outcome', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100 });
+      const contractState = new ContractStateService(createFakeRpcClient(new Map()), 0);
+      jest
+        .spyOn(contractState, 'getEscrowStateSnapshot')
+        .mockRejectedValue(new Error('unexpected decoding failure'));
+      const service = new EscrowReconciliationService({ contractStateService: contractState });
+
+      const result = await service.reconcileEscrow(String(escrow._id));
+
+      expect(result.outcome).toBe('error');
+      expect(result.reason).toContain('unexpected decoding failure');
+      // The escrow itself is untouched — an unreadable chain is not evidence.
+      const after = await Escrow.findById(escrow._id).lean();
+      expect(after?.amount).toBe(100);
+    });
+
+    it('still returns the outcome when the audit log write fails', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100, lastSyncedLedger: 10 });
+      jest
+        .spyOn(auditLogRepository, 'record')
+        .mockRejectedValue(new Error('audit log collection unavailable'));
+
+      const result = await buildService({
+        [contractId]: { status: 'refunded', balance: 0, lastModifiedLedgerSeq: 11 },
+      }).reconcileEscrow(String(escrow._id));
+
+      // A lost audit write must not swallow the finding itself.
+      expect(result.outcome).toBe('mismatch');
+      expect(result.auditLogId).toBeUndefined();
+    });
+  });
+
+  describe('refuses to repair from data it cannot trust', () => {
+    it('flags a non-integer on-chain balance instead of writing it to the escrow', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100, lastSyncedLedger: 10 });
+      // A fractional stroop balance is not representable. The status matches,
+      // so the repair path is reachable — it must decline rather than round.
+      //
+      // The snapshot is stubbed rather than encoded: a float cannot survive
+      // XDR round-tripping, so the reader boundary is the only place such a
+      // value can enter, and it is the service's own guard under test here.
+      const contractState = new ContractStateService(createFakeRpcClient(new Map()), 0);
+      jest.spyOn(contractState, 'getEscrowStateSnapshot').mockResolvedValue({
+        state: { status: 'locked', balance: 1.5 },
+        lastModifiedLedgerSeq: 10,
+      });
+      const service = new EscrowReconciliationService({ contractStateService: contractState });
+
+      const result = await service.reconcileEscrow(String(escrow._id));
+
+      expect(result.outcome).toBe('mismatch');
+      expect(result.driftFields).toContain('balance');
+      expect(result.repairedFields).toEqual([]);
+      const after = await Escrow.findById(escrow._id).lean();
+      expect(after?.amount).toBe(100);
+    });
+
+    it('aborts the repair when the status changes under it', async () => {
+      const contractId = newContractId();
+      const escrow = await seedEscrow({ contractId, amount: 100, lastSyncedLedger: 10 });
+      // The guarded update matches on the status read before the write; a
+      // concurrent release moves it, so the repair must abort, not retry.
+      jest.spyOn(escrowRepository, 'repairReconciledFields').mockResolvedValueOnce(null);
+
+      const result = await buildService({
+        [contractId]: { status: 'locked', balance: 2_000_000_000, lastModifiedLedgerSeq: 11 },
+      }).reconcileEscrow(String(escrow._id));
+
+      expect(result.outcome).toBe('skipped');
+      expect(result.repairedFields).toEqual([]);
+      expect(result.reason).toContain('status changed during reconciliation');
+      const after = await Escrow.findById(escrow._id).lean();
+      expect(after?.amount).toBe(100);
+      // An aborted repair is not an admin finding, so nothing is logged.
+      expect(await AuditLog.countDocuments({})).toBe(0);
+    });
+  });
+
+  describe('scheduled sweep survives its own failures', () => {
+    it('returns null instead of throwing when the sweep fails outright', async () => {
+      jest
+        .spyOn(escrowReconciliationService, 'reconcileAll')
+        .mockRejectedValue(new Error('database unavailable'));
+
+      // The job runs unattended on a cron tick with no caller to catch it:
+      // an escaping rejection would take down the process.
+      await expect(runEscrowReconciliationSweep()).resolves.toBeNull();
+    });
+  });
+
+  describe('refuses to trust a local amount it cannot convert', () => {
+    it('repairs from chain when the local amount exceeds the convertible range', async () => {
+      const contractId = newContractId();
+      // Above MAX_CONVERTIBLE_AMOUNT, so the local figure cannot be expressed
+      // in stroops at all. The chain is then the only usable source.
+      const escrow = await seedEscrow({
+        contractId,
+        amount: 1_000_000_000,
+        lastSyncedLedger: 10,
+      });
+
+      const result = await buildService({
+        [contractId]: { status: 'locked', balance: 1_000_000_000, lastModifiedLedgerSeq: 10 },
+      }).reconcileEscrow(String(escrow._id));
+
+      expect(result.outcome).toBe('repaired');
+      expect(result.driftFields).toContain('balance');
+      expect(result.repairedFields).toContain('amount');
+      const after = await Escrow.findById(escrow._id).lean();
+      expect(after?.amount).toBe(100);
+    });
+  });
+
+  describe('batch tallies', () => {
+    it('counts a lock-blocked escrow as skipped without aborting the sweep', async () => {
+      const blocked = newContractId();
+      const healthy = newContractId();
+      await seedEscrow({ contractId: blocked, amount: 100, lastSyncedLedger: 10 });
+      await seedEscrow({ contractId: healthy, amount: 100, lastSyncedLedger: 10 });
+
+      // The first escrow is mid-release: its locks are unavailable.
+      let call = 0;
+      mockedWithLocks.mockImplementation(
+        async (_resources: string[], fn: () => Promise<unknown>) => {
+          call += 1;
+          if (call === 1) throw new Error('Lock already held by another operation');
+          return fn();
+        },
+      );
+
+      const batch: ReconciliationBatchResult = await buildService({
+        [blocked]: { status: 'locked', balance: 1_000_000_000, lastModifiedLedgerSeq: 10 },
+        [healthy]: { status: 'locked', balance: 1_000_000_000, lastModifiedLedgerSeq: 10 },
+      }).reconcileAll();
+
+      expect(batch.totalChecked).toBe(2);
+      expect(batch.skippedCount).toBe(1);
+      expect(batch.consistentCount).toBe(1);
+      expect(batch.results.map((r) => r.outcome).sort()).toEqual(['consistent', 'skipped']);
+    });
+
+    it('isolates a failing escrow so one bad record cannot abort the sweep', async () => {
+      const failing = newContractId();
+      const healthy = newContractId();
+      await seedEscrow({ contractId: failing, amount: 100, lastSyncedLedger: 10 });
+      await seedEscrow({ contractId: healthy, amount: 100, lastSyncedLedger: 10 });
+
+      const realFindById = escrowRepository.findById.bind(escrowRepository);
+      let reads = 0;
+      jest.spyOn(escrowRepository, 'findById').mockImplementation(async (id: string) => {
+        reads += 1;
+        if (reads === 1) throw new Error('transient read failure');
+        return realFindById(id);
+      });
+
+      const batch = await buildService({
+        [failing]: { status: 'locked', balance: 1_000_000_000, lastModifiedLedgerSeq: 10 },
+        [healthy]: { status: 'locked', balance: 1_000_000_000, lastModifiedLedgerSeq: 10 },
+      }).reconcileAll();
+
+      // The sweep is scheduled and unattended: aborting on the first bad
+      // record would silently stop reconciling everything behind it.
+      expect(batch.totalChecked).toBe(2);
+      expect(batch.errorCount).toBe(1);
+      expect(batch.consistentCount).toBe(1);
+      expect(batch.results.some((r) => r.reason.includes('transient read failure'))).toBe(true);
+    });
+
+    it('scans only the statuses it is given', async () => {
+      const locked = newContractId();
+      const pending = newContractId();
+      await seedEscrow({ contractId: locked, status: EscrowStatus.LOCKED });
+      await seedEscrow({ contractId: pending, status: EscrowStatus.PENDING });
+
+      const batch = await buildService({
+        [locked]: { status: 'locked', balance: 1_000_000_000 },
+        [pending]: { status: 'pending', balance: 0 },
+      }).reconcileAll({ statuses: [EscrowStatus.PENDING] });
+
+      expect(batch.totalChecked).toBe(1);
+      expect(ACTIVE_RECONCILIATION_STATUSES).toContain(EscrowStatus.PENDING);
+    });
+  });
 });
